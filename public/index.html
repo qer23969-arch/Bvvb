@@ -1186,7 +1186,7 @@ const state = {
   mode: '1v1', agentIdx: 0, weaponIdx: 0, secondaryIdx: 4, skinIdx: 0, activeSlot: 0, mapIdx: 0,
   gfx: 'high', diff: 'medium', touchMode: 'auto', sens: 1.0,
   inMatch: false, paused: false, round: 1, scoreYou: 0, scoreEnemy: 0, roundTime: 90,
-  kills: 0, deaths: 0, headshots: 0, roomCode: null, isReady: false
+  kills: 0, deaths: 0, headshots: 0, roomCode: null, isReady: false, mpPlayers: [], mySpawnIdx: 0
 };
 
 // 1) Menu Agent Preview
@@ -1443,13 +1443,43 @@ function buildMap(mapCfg) {
 /* ============================================================================
    GAMEPLAY, AI BOT, & ABILITIES
 ============================================================================ */
+function getMpSpawn(idx) {
+  const spawns = [
+    { x: 0, z: 22, yaw: 0 },
+    { x: 0, z: -22, yaw: Math.PI },
+    { x: -10, z: -22, yaw: Math.PI },
+    { x: 10, z: -22, yaw: Math.PI }
+  ];
+  return spawns[idx % spawns.length];
+}
+
 function spawnEnemies() {
   targets.forEach(t => scene.remove(t.mesh)); targets = [];
+  remotePlayers.forEach(rp => { if (rp.mesh) scene.remove(rp.mesh); });
+  remotePlayers.clear();
+
   if (state.mode === 'practice') {
     [[0, -6], [-8, -10], [8, -10], [-14, -18], [14, -18], [0, -22]].forEach(([x, z], idx) => {
       const ag = AGENTS[(idx + 1) % AGENTS.length], mesh = buildHumanoidAgent(ag, true);
       mesh.position.set(x, 0, z); scene.add(mesh);
       targets.push({ id: idx, name: `เป้าซ้อม-${idx + 1}`, agent: ag, mesh, hp: 100, alive: true, respawnTimer: 0, baseX: x, movePhase: idx * 1.1, isPractice: true, fireCd: 999 });
+    });
+  } else if (state.mode === 'multiplayer' && socket && socket.connected && state.mpPlayers.length > 0) {
+    state.mpPlayers.forEach((mp, idx) => {
+      if (mp.id === socket.id) {
+        const sp = getMpSpawn(idx);
+        player.pos.set(sp.x, 1.75, sp.z);
+        player.yaw = sp.yaw;
+        state.mySpawnIdx = idx;
+      } else {
+        const ag = AGENTS.find(a => a.id === mp.agentId) || AGENTS[1];
+        const mesh = buildHumanoidAgent(ag, true);
+        const sp = getMpSpawn(idx);
+        mesh.position.set(sp.x, 0, sp.z);
+        mesh.rotation.y = sp.yaw + Math.PI;
+        scene.add(mesh);
+        remotePlayers.set(mp.id, { ...mp, agent: ag, mesh, hp: 100, armor: 50, alive: true, spawnIdx: idx });
+      }
     });
   } else {
     const enemyAg = AGENTS[(state.agentIdx + 2) % AGENTS.length], mesh = buildHumanoidAgent(enemyAg, true);
@@ -1486,7 +1516,7 @@ function spawnImpactSparks(pos, color, count = 8) {
 }
 
 function fireWeapon() {
-  if (!state.inMatch || state.paused || player.reloading || player.fireCooldown > 0) return;
+  if (!state.inMatch || state.paused || player.hp <= 0 || player.reloading || player.fireCooldown > 0) return;
   const w = WEAPONS[state.activeSlot === 0 ? state.weaponIdx : state.secondaryIdx], sk = SKINS[state.skinIdx];
   if (player.ammo <= 0) { startReload(); return; }
 
@@ -1511,19 +1541,41 @@ function fireWeapon() {
     const hitObjs = [];
     colliders.forEach(c => hitObjs.push(c.mesh)); tempShields.forEach(s => hitObjs.push(s.mesh));
     targets.forEach(t => { if (t.alive) hitObjs.push(t.mesh); });
+    remotePlayers.forEach(rp => { if (rp.alive && rp.mesh) hitObjs.push(rp.mesh); });
     const hits = raycaster.intersectObjects(hitObjs, true);
     let endPt = camera.position.clone().addScaledVector(dir, 90);
     if (hits.length > 0) {
       const h = hits[0]; endPt = h.point;
-      let ownerTarget = null, obj = h.object;
-      while (obj) { ownerTarget = targets.find(t => t.mesh === obj); if (ownerTarget) break; obj = obj.parent; }
+      let ownerTarget = null, ownerRemote = null, obj = h.object;
+      while (obj) {
+        ownerTarget = targets.find(t => t.mesh === obj);
+        if (!ownerTarget) {
+          for (const rp of remotePlayers.values()) { if (rp.mesh === obj) { ownerRemote = rp; break; } }
+        }
+        if (ownerTarget || ownerRemote) break;
+        obj = obj.parent;
+      }
       if (ownerTarget) {
         const isHead = h.object.userData?.hitPart === 'head' || h.point.y > 1.46;
         damageTarget(ownerTarget, Math.round(w.dmg * (isHead ? w.headMult : 1)), isHead);
         spawnImpactSparks(h.point, isHead ? 0xff3b5c : sk.glow, 10);
+      } else if (ownerRemote) {
+        const isHead = h.object.userData?.hitPart === 'head' || h.point.y > 1.46;
+        const dmg = Math.round(w.dmg * (isHead ? w.headMult : 1));
+        sfx.playHit(isHead);
+        const hm = document.getElementById('hitmarker'); hm.className = isHead ? 'show headshot' : 'show'; setTimeout(() => hm.className = '', 120);
+        spawnImpactSparks(h.point, isHead ? 0xff3b5c : sk.glow, 10);
+        if (socket && socket.connected) socket.emit('playerHit', { targetId: ownerRemote.id, damage: dmg, isHead });
       } else spawnImpactSparks(h.point, sk.glow, 6);
     }
     spawnTracer(muzzleWorld, endPt, sk.glow);
+    if (socket && socket.connected) {
+      socket.emit('playerShoot', {
+        start: { x: muzzleWorld.x, y: muzzleWorld.y, z: muzzleWorld.z },
+        end: { x: endPt.x, y: endPt.y, z: endPt.z },
+        color: sk.glow
+      });
+    }
   }
   updateHUD();
 }
@@ -1634,7 +1686,8 @@ function useAbility(idx) {
   updateHUD();
 }
 
-function startMatch() {
+function startMatch(mpPlayers) {
+  if (Array.isArray(mpPlayers)) state.mpPlayers = mpPlayers;
   sfx.init();
   document.getElementById('main-menu').classList.add('hidden');
   document.getElementById('screen-multiplayer').classList.add('hidden');
@@ -2118,14 +2171,33 @@ function wireSocketEvents() {
   });
   socket.on('healthUpdate', data => {
     if (data.id === socket.id) {
-      player.hp = data.hp; player.armor = data.armor; updateHUD();
+      const wasDead = player.hp <= 0;
+      player.hp = data.hp; player.armor = data.armor;
+      if (!wasDead && data.hp <= 0) {
+        state.deaths++;
+        showToast('คุณถูกกำจัด! เกิดใหม่ใน 3 วินาที...');
+      } else if (wasDead && data.hp > 0) {
+        const sp = getMpSpawn(state.mySpawnIdx || 0);
+        player.pos.set(sp.x, 1.75, sp.z); player.yaw = sp.yaw; player.pitch = 0;
+        equipWeapon(state.activeSlot || 0);
+        showToast('เกิดใหม่แล้ว!');
+      }
+      updateHUD();
     } else {
       const rp = remotePlayers.get(data.id);
-      if (rp) { rp.hp = data.hp; rp.alive = data.hp > 0; if (!rp.alive) rp.mesh.rotation.x = -Math.PI / 2; else rp.mesh.rotation.x = 0; }
+      if (rp && rp.mesh) {
+        rp.hp = data.hp; rp.alive = data.hp > 0;
+        if (!rp.alive) { rp.mesh.rotation.x = -Math.PI / 2; rp.mesh.position.y = 0.25; }
+        else { rp.mesh.rotation.x = 0; rp.mesh.position.y = 0; }
+      }
     }
   });
   socket.on('playerEliminated', data => {
     addKillFeed(data.killer, data.victim, data.isHead);
+    const myName = (document.getElementById('mp-callsign').value || 'Phantom_TH');
+    if (data.killer === myName) { state.kills++; if (data.isHead) state.headshots++; state.scoreYou++; }
+    else if (data.victim === myName) { state.scoreEnemy++; }
+    updateHUD();
   });
 }
 
